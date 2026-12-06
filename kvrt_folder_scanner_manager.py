@@ -9,7 +9,9 @@ Features:
 - Selectable profile directory and scan-log directory.
 - Edit, create, rename, and delete scan profiles in the GUI.
 - Scans folders and all file types contained in them.
-- Does not pass -processlevel, so KVRT does not automatically disinfect/delete.
+- Silent mode (-silent) and silent auto-disinfection (-adinsilent) are off by default;
+  each applies only when its checkbox is ticked.
+- Never passes -processlevel.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import (
     BOTH,
+    BooleanVar,
     END,
     LEFT,
     RIGHT,
@@ -154,6 +157,8 @@ class ConfigStore:
         return {
             "kvrt_path": str(Path.home() / "Downloads" / "KVRT.exe"),
             "scan_folders": default_folders(),
+            "silent_mode": False,
+            "adinsilent": False,
         }
 
     @staticmethod
@@ -175,6 +180,8 @@ class ConfigStore:
         return {
             "kvrt_path": str(data.get("kvrt_path", defaults["kvrt_path"])).strip(),
             "scan_folders": clean_folders,
+            "silent_mode": data.get("silent_mode") is True,
+            "adinsilent": data.get("adinsilent") is True,
         }
 
     def _migrate_legacy_config(self) -> None:
@@ -277,7 +284,13 @@ class KVRTScanner:
             except OSError:
                 pass
 
-    def scan(self, kvrt_path: Path, folders: list[Path]) -> None:
+    def scan(
+        self,
+        kvrt_path: Path,
+        folders: list[Path],
+        silent: bool = False,
+        auto_disinfect: bool = False,
+    ) -> None:
         if not is_windows():
             raise RuntimeError("此脚本只能在 Windows 上运行。")
         if not kvrt_path.is_file():
@@ -310,10 +323,14 @@ class KVRTScanner:
             "\r\n".join(str(path) for path in valid_folders), encoding="utf-8-sig"
         )
 
-        args = [
-            str(kvrt_path),
-            "-accepteula",
-            "-silent",
+        # Auto-disinfection only makes sense inside silent mode.
+        use_adinsilent = silent and auto_disinfect
+        args = [str(kvrt_path)]
+        if silent:
+            args += ["-accepteula", "-silent"]
+            if use_adinsilent:
+                args.append("-adinsilent")
+        args += [
             "-dontencrypt",
             "-details",
             "-customlist",
@@ -328,9 +345,13 @@ class KVRTScanner:
         for folder in valid_folders:
             self.event_queue.put(("log", f"  • {folder}"))
         self.event_queue.put(("log", f"启动命令：{command_display}"))
-        self.event_queue.put(
-            ("log", "提示：未指定 -processlevel，KVRT 仅检测并记录，不自动清除/删除。")
-        )
+        if use_adinsilent:
+            notice = "提示：已启用静默模式自动杀毒（-adinsilent），检测到的威胁将由 KVRT 自动处理。"
+        elif silent:
+            notice = "提示：已启用静默模式但未启用自动杀毒，KVRT 仅检测并记录，不自动清除/删除。"
+        else:
+            notice = "提示：未启用静默模式，KVRT 以普通窗口方式运行，许可协议等由你在其界面中确认。"
+        self.event_queue.put(("log", notice))
         self.event_queue.put(("status", "KVRT 正在扫描……"))
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -397,9 +418,13 @@ class ScannerApp:
         self.logs_dir_var = StringVar(value=str(self.store.logs_dir))
         self.status_var = StringVar(value="就绪")
         self.profile_status_var = StringVar(value="")
+        self.silent_mode_var = BooleanVar(value=False)
+        self.adinsilent_var = BooleanVar(value=False)
 
         self._build_ui()
         self.kvrt_var.trace_add("write", self._on_profile_edited)
+        self.silent_mode_var.trace_add("write", self._on_profile_edited)
+        self.adinsilent_var.trace_add("write", self._on_profile_edited)
         self._refresh_profiles()
         self._poll_events()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -482,7 +507,28 @@ class ScannerApp:
             command=lambda: webbrowser.open(OFFICIAL_KVRT_PAGE),
         ).pack(side=LEFT)
 
-        folders_frame = ttk.LabelFrame(outer, text="4. 当前配置的扫描目录", padding=8)
+        options_frame = ttk.LabelFrame(outer, text="4. 扫描选项", padding=8)
+        options_frame.pack(fill=X, pady=(0, 8))
+        ttk.Checkbutton(
+            options_frame,
+            text="静默模式（-silent）：勾选后 KVRT 以静默方式运行并自动接受许可协议",
+            variable=self.silent_mode_var,
+            command=self._sync_silent_options,
+        ).pack(anchor=W)
+        self.adinsilent_check = ttk.Checkbutton(
+            options_frame,
+            text="静默模式自动杀毒（-adinsilent）：仅在静默模式下生效，检测到威胁后自动杀毒",
+            variable=self.adinsilent_var,
+            state="disabled",
+        )
+        self.adinsilent_check.pack(anchor=W, pady=(4, 0))
+        ttk.Label(
+            options_frame,
+            text="两项默认均不勾选。未勾选静默模式时，KVRT 以普通窗口运行；请谨慎开启自动杀毒。",
+            style="Hint.TLabel",
+        ).pack(anchor=W, pady=(5, 0))
+
+        folders_frame = ttk.LabelFrame(outer, text="5. 当前配置的扫描目录", padding=8)
         folders_frame.pack(fill=BOTH, expand=False, pady=(0, 8))
         list_frame = ttk.Frame(folders_frame)
         list_frame.pack(fill=X, expand=True)
@@ -531,7 +577,7 @@ class ScannerApp:
             side=RIGHT, padx=6
         )
 
-        log_frame = ttk.LabelFrame(outer, text="5. 扫描日志（实时输出）", padding=8)
+        log_frame = ttk.LabelFrame(outer, text="6. 扫描日志（实时输出）", padding=8)
         log_frame.pack(fill=BOTH, expand=True)
         self.log_view = ScrolledText(
             log_frame, height=12, wrap="word", font=("Consolas", 9), state="disabled"
@@ -555,6 +601,14 @@ class ScannerApp:
             wraplength=950,
         )
         self.path_hint.pack(anchor=W, pady=(5, 0))
+
+    def _sync_silent_options(self) -> None:
+        """Auto-disinfection only applies in silent mode, so gate its checkbox on it."""
+        if self.silent_mode_var.get():
+            self.adinsilent_check.configure(state="normal")
+        else:
+            self.adinsilent_var.set(False)
+            self.adinsilent_check.configure(state="disabled")
 
     def _update_path_hint(self) -> None:
         profile_path = str(self.current_profile_path) if self.current_profile_path else "未选择"
@@ -608,6 +662,9 @@ class ScannerApp:
                 self.folder_list.delete(item)
             for folder in data.get("scan_folders", []):
                 self.folder_list.insert("", END, values=(folder,))
+            self.silent_mode_var.set(data.get("silent_mode", False))
+            self.adinsilent_var.set(data.get("adinsilent", False))
+            self._sync_silent_options()
             self.current_profile_path = path
             self.profile_dirty = False
             self.profile_status_var.set("配置已加载")
@@ -634,6 +691,8 @@ class ScannerApp:
             data = {
                 "kvrt_path": self.kvrt_var.get().strip(),
                 "scan_folders": self._folder_values(),
+                "silent_mode": self.silent_mode_var.get(),
+                "adinsilent": self.adinsilent_var.get(),
             }
             self.store.save_profile(self.current_profile_path, data)
             self.profile_dirty = False
@@ -831,13 +890,27 @@ class ScannerApp:
             messagebox.showwarning("没有有效目录", "请至少添加一个存在的扫描文件夹。")
             return
 
-        # Silent KVRT mode requires EULA/Privacy/KSN acceptance.
+        silent = self.silent_mode_var.get()
+        auto_disinfect = silent and self.adinsilent_var.get()
+
+        # Silent mode passes -accepteula, so the user must confirm EULA/Privacy/KSN first.
+        if silent:
+            notice_lines = [
+                "KVRT 静默扫描会通过 -accepteula 自动接受卡巴斯基的最终用户许可协议、隐私政策和 KSN 声明。",
+                "继续表示你已阅读并同意 KVRT 首次运行时适用的相关条款。",
+                (
+                    "已勾选“静默模式自动杀毒”（-adinsilent）：检测到的威胁将由 KVRT 自动杀毒。"
+                    if auto_disinfect
+                    else "未勾选“静默模式自动杀毒”：检测到威胁后只生成报告，不自动清除。"
+                ),
+            ]
+        else:
+            notice_lines = [
+                "未勾选静默模式：KVRT 将以普通窗口方式启动，许可协议等由你在 KVRT 界面中确认。",
+            ]
         accepted = messagebox.askyesno(
-            "KVRT 使用条款确认",
-            "KVRT 静默扫描需要自动接受卡巴斯基的最终用户许可协议、隐私政策和 KSN 声明。\n\n"
-            "继续表示你已阅读并同意 KVRT 首次运行时适用的相关条款。\n\n"
-            "本工具不会传入自动清除参数；检测到威胁后只生成报告。\n\n"
-            f"即将执行：{label}\n\n是否继续？",
+            "KVRT 扫描确认",
+            "\n\n".join(notice_lines) + f"\n\n即将执行：{label}\n\n是否继续？",
         )
         if not accepted:
             return
@@ -854,14 +927,18 @@ class ScannerApp:
 
         thread = threading.Thread(
             target=self._scan_worker,
-            args=(kvrt_path, valid),
+            args=(kvrt_path, valid, silent, auto_disinfect),
             daemon=True,
         )
         thread.start()
 
-    def _scan_worker(self, kvrt_path: Path, folders: list[Path]) -> None:
+    def _scan_worker(
+        self, kvrt_path: Path, folders: list[Path], silent: bool, auto_disinfect: bool
+    ) -> None:
         try:
-            self.scanner.scan(kvrt_path, folders)
+            self.scanner.scan(
+                kvrt_path, folders, silent=silent, auto_disinfect=auto_disinfect
+            )
         except Exception as exc:
             self.events.put(("error", str(exc)))
 
