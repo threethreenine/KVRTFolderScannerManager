@@ -49,6 +49,58 @@ from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
 APP_NAME = "KVRT Folder Scanner Manager"
+RETENTION_DAYS = 30
+MAX_RETAINED_JOBS = 20
+MAX_GUI_LOG_LINES = 5000
+MAX_OUTPUT_LINE_CHARS = 8192
+
+
+def verify_kvrt_executable(path: Path) -> None:
+    """Require a valid Authenticode signature issued to Kaspersky."""
+    if not is_windows():
+        raise RuntimeError("KVRT 签名校验只能在 Windows 上执行。")
+    path = path.expanduser().resolve(strict=True)
+    if not path.is_file() or path.suffix.casefold() != ".exe":
+        raise ValueError("所选 KVRT 必须是有效的 .exe 文件。")
+    if path.name.casefold() != "kvrt.exe":
+        raise ValueError("为避免误执行其他程序，文件名必须是 KVRT.exe。")
+    escaped = str(path).replace("'", "''")
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        f"$s=Get-AuthenticodeSignature -LiteralPath '{escaped}'; "
+        "[pscustomobject]@{Status=[string]$s.Status;"
+        "Subject=[string]$s.SignerCertificate.Subject;"
+        "Issuer=[string]$s.SignerCertificate.Issuer} | ConvertTo-Json -Compress"
+    )
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    powershell = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if not powershell.is_file():
+        raise RuntimeError("找不到 Windows PowerShell，无法验证 KVRT 数字签名。")
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("KVRT 数字签名校验超时，已拒绝执行。") from exc
+    except OSError as exc:
+        raise RuntimeError("无法启动 PowerShell 进行 KVRT 数字签名校验。") from exc
+    if result.returncode != 0:
+        raise RuntimeError("KVRT 数字签名校验失败：" + (result.stderr.strip() or result.stdout.strip()))
+    try:
+        signature = json.loads(result.stdout.strip())
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("无法解析 KVRT 数字签名校验结果。") from exc
+    status = str(signature.get("Status", "")).casefold()
+    subject = str(signature.get("Subject", "")).casefold()
+    if status != "valid" or "kaspersky" not in subject:
+        raise RuntimeError(
+            "KVRT 未通过可信发布者校验，已拒绝执行。"
+            f"签名状态：{signature.get('Status', '未知')}；"
+            f"签名者：{signature.get('Subject', '未知')}"
+        )
 # OFFICIAL_KVRT_PAGE = "https://www.kaspersky.com/downloads/free-virus-removal-tool"
 OFFICIAL_KVRT_PAGE = "https://devbuilds.s.kaspersky-labs.com/devbuilds/KVRT/latest/full/KVRT.exe"
 
@@ -268,33 +320,97 @@ class ConfigStore:
         self.save_settings()
 
 
+    def cleanup_old_jobs(self) -> None:
+        """Bound application-owned logs, scope files and per-job report folders."""
+        cutoff = time.time() - RETENTION_DAYS * 86400
+        job_pattern = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{8}$", re.IGNORECASE)
+        collections = [
+            (self.jobs_dir, lambda p: p.is_file() and bool(re.fullmatch(
+                r"\d{8}_\d{6}_[0-9a-f]{8}_scan_scope\.txt", p.name, re.IGNORECASE
+            ))),
+            # logs_dir is user-selectable: touch only files created by this app.
+            (self.logs_dir, lambda p: p.is_file() and bool(re.fullmatch(
+                r"\d{8}_\d{6}_[0-9a-f]{8}\.log", p.name, re.IGNORECASE
+            ))),
+            (self.data_dir, lambda p: p.is_dir() and bool(job_pattern.fullmatch(p.name))),
+        ]
+        for directory, predicate in collections:
+            try:
+                items = [p for p in directory.iterdir() if predicate(p)]
+                items.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                for index, item in enumerate(items):
+                    try:
+                        if item.stat().st_mtime < cutoff or index >= MAX_RETAINED_JOBS:
+                            if item.is_dir():
+                                import shutil
+                                shutil.rmtree(item, ignore_errors=True)
+                            else:
+                                item.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+
+
 class KVRTScanner:
     def __init__(self, store: ConfigStore, event_queue: queue.Queue):
         self.store = store
         self.event_queue = event_queue
         self._process: subprocess.Popen | None = None
         self._process_lock = threading.Lock()
+        self._stop_requested = threading.Event()
+
+    def _emit(self, kind: str, payload) -> None:
+        try:
+            self.event_queue.put_nowait((kind, payload))
+        except queue.Full:
+            if kind != "log":
+                try:
+                    self.event_queue.get_nowait()
+                    self.event_queue.put_nowait((kind, payload))
+                except (queue.Empty, queue.Full):
+                    pass
+
+    def _terminate_process(self, process: subprocess.Popen, force: bool = False) -> None:
+        if process.poll() is not None:
+            return
+        if is_windows():
+            try:
+                subprocess.run(
+                    ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=8, check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                process.wait(timeout=5)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def stop(self) -> None:
+        self._stop_requested.set()
         with self._process_lock:
             process = self._process
         if process and process.poll() is None:
-            try:
-                process.terminate()
-            except OSError:
-                pass
+            self._terminate_process(process)
 
-    def scan(
-        self,
-        kvrt_path: Path,
-        folders: list[Path],
-        silent: bool = False,
-        auto_disinfect: bool = False,
-    ) -> None:
+    def scan(self, kvrt_path: Path, folders: list[Path],
+             silent: bool = False, auto_disinfect: bool = False) -> None:
         if not is_windows():
             raise RuntimeError("此脚本只能在 Windows 上运行。")
-        if not kvrt_path.is_file():
-            raise FileNotFoundError(f"找不到 KVRT.exe：{kvrt_path}")
+        verify_kvrt_executable(kvrt_path)
         if not folders:
             raise ValueError("扫描目录列表为空。")
 
@@ -302,7 +418,7 @@ class KVRTScanner:
         seen: set[str] = set()
         for folder in folders:
             if not folder.exists() or not folder.is_dir():
-                self.event_queue.put(("log", f"[跳过] 目录不存在或不是文件夹：{folder}"))
+                self._emit("log", f"[跳过] 目录不存在或不是文件夹：{folder}")
                 continue
             canonical = folder.resolve()
             key = os.path.normcase(str(canonical))
@@ -312,88 +428,96 @@ class KVRTScanner:
         if not valid_folders:
             raise ValueError("没有可扫描的有效文件夹。")
 
+        self._stop_requested.clear()
         job_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:8]
         self.store.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.store.logs_dir.mkdir(parents=True, exist_ok=True)
         self.store.data_dir.mkdir(parents=True, exist_ok=True)
+        self.store.cleanup_old_jobs()
 
         scope_file = self.store.jobs_dir / f"{job_id}_scan_scope.txt"
-        # KVRT documents ANSI or UTF-8 with BOM for -customlist.
-        scope_file.write_text(
-            "\r\n".join(str(path) for path in valid_folders), encoding="utf-8-sig"
-        )
+        report_dir = self.store.data_dir / job_id
+        report_dir.mkdir(parents=True, exist_ok=False)
+        scope_file.write_text("\r\n".join(str(path) for path in valid_folders), encoding="utf-8-sig")
 
-        # Auto-disinfection only makes sense inside silent mode.
         use_adinsilent = silent and auto_disinfect
-        args = [str(kvrt_path)]
+        args = [str(kvrt_path.resolve())]
         if silent:
             args += ["-accepteula", "-silent"]
             if use_adinsilent:
                 args.append("-adinsilent")
-        args += [
-            "-dontencrypt",
-            "-details",
-            "-customlist",
-            str(scope_file),
-            "-d",
-            str(self.store.data_dir),
-        ]
+        args += ["-dontencrypt", "-details", "-customlist", str(scope_file), "-d", str(report_dir)]
         command_display = subprocess.list2cmdline(args)
-        self.event_queue.put(("log", "=" * 72))
-        self.event_queue.put(("log", f"扫描任务：{job_id}"))
-        self.event_queue.put(("log", "扫描目录："))
+        log_path = self.store.logs_dir / f"{job_id}.log"
+        self._emit("log", "=" * 72)
+        self._emit("log", f"扫描任务：{job_id}")
+        self._emit("log", "扫描目录：")
         for folder in valid_folders:
-            self.event_queue.put(("log", f"  • {folder}"))
-        self.event_queue.put(("log", f"启动命令：{command_display}"))
-        if use_adinsilent:
-            notice = "提示：已启用静默模式自动杀毒（-adinsilent），检测到的威胁将由 KVRT 自动处理。"
-        elif silent:
-            notice = "提示：已启用静默模式但未启用自动杀毒，KVRT 仅检测并记录，不自动清除/删除。"
-        else:
-            notice = "提示：未启用静默模式，KVRT 以普通窗口方式运行，许可协议等由你在其界面中确认。"
-        self.event_queue.put(("log", notice))
-        self.event_queue.put(("status", "KVRT 正在扫描……"))
+            self._emit("log", f"  • {folder}")
+        self._emit("log", f"启动命令：{command_display}")
+        notice = (
+            "提示：已启用静默模式自动杀毒（-adinsilent），检测到的威胁将由 KVRT 自动处理。"
+            if use_adinsilent else
+            "提示：已启用静默模式但未启用自动杀毒，KVRT 仅检测并记录，不自动清除/删除。"
+            if silent else
+            "提示：未启用静默模式，KVRT 以普通窗口方式运行，许可协议等由你在其界面中确认。"
+        )
+        self._emit("log", notice)
+        self._emit("status", "KVRT 正在扫描……")
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        log_path = self.store.logs_dir / f"{job_id}.log"
         start_time = time.time()
+        process = None
+        return_code = -1
         try:
-            with log_path.open("a", encoding="utf-8", errors="replace") as log_file:
-                log_file.write(f"[{datetime.now().isoformat()}] {command_display}\n")
-                with subprocess.Popen(
-                    args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    creationflags=creationflags,
-                ) as process:
+            with log_path.open("ab", buffering=0) as log_file:
+                log_file.write((f"[{datetime.now().isoformat()}] {command_display}\r\n").encode("utf-8", "replace"))
+                with log_path.open("rb", buffering=0) as reader:
+                    reader.seek(0, os.SEEK_END)
+                    process = subprocess.Popen(
+                        args, stdout=log_file, stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL, creationflags=creationflags, close_fds=True,
+                    )
                     with self._process_lock:
                         self._process = process
-                    assert process.stdout is not None
-                    for line in process.stdout:
-                        clean = line.rstrip("\r\n")
-                        log_file.write(clean + "\n")
-                        log_file.flush()
-                        self.event_queue.put(("log", clean))
-                    return_code = process.wait()
-                    with self._process_lock:
-                        self._process = None
-        except Exception:
+                    pending = b""
+                    exited_at = None
+                    while True:
+                        if self._stop_requested.is_set() and process.poll() is None:
+                            self._terminate_process(process)
+                        if process.poll() is not None and exited_at is None:
+                            exited_at = time.monotonic()
+                        chunk = reader.read(65536)
+                        if chunk:
+                            pending += chunk
+                            while b"\n" in pending:
+                                raw, pending = pending.split(b"\n", 1)
+                                self._emit("log", raw[:MAX_OUTPUT_LINE_CHARS].decode("utf-8", "replace").rstrip("\r"))
+                            if len(pending) > MAX_OUTPUT_LINE_CHARS:
+                                self._emit("log", pending[:MAX_OUTPUT_LINE_CHARS].decode("utf-8", "replace") + " …[超长输出已截断]")
+                                pending = b""
+                        else:
+                            if exited_at is not None and time.monotonic() - exited_at >= 2.0:
+                                break
+                            time.sleep(0.15)
+                    if pending:
+                        self._emit("log", pending[:MAX_OUTPUT_LINE_CHARS].decode("utf-8", "replace").rstrip("\r"))
+                return_code = process.wait(timeout=5)
+        finally:
+            if process is not None and process.poll() is None:
+                self._terminate_process(process, force=True)
             with self._process_lock:
                 self._process = None
-            raise
+            try:
+                scope_file.unlink(missing_ok=True)
+            except (OSError, UnboundLocalError):
+                pass
 
         elapsed = int(time.time() - start_time)
-        self.event_queue.put(
-            ("log", f"KVRT 进程结束，退出代码：{return_code}，耗时：{elapsed} 秒")
-        )
-        self.event_queue.put(("log", f"KVRT 数据/报告目录：{self.store.data_dir}"))
-        self.event_queue.put(("log", f"本工具日志：{log_path}"))
-        self.event_queue.put(("scan_done", (return_code, log_path, self.store.data_dir)))
+        self._emit("log", f"KVRT 进程结束，退出代码：{return_code}，耗时：{elapsed} 秒")
+        self._emit("log", f"KVRT 数据/报告目录：{report_dir}")
+        self._emit("log", f"本工具日志：{log_path}")
+        self._emit("scan_done", (return_code, log_path, report_dir))
 
 
 class ScannerApp:
@@ -404,7 +528,7 @@ class ScannerApp:
         self.root.minsize(880, 680)
 
         self.store = ConfigStore()
-        self.events: queue.Queue = queue.Queue()
+        self.events: queue.Queue = queue.Queue(maxsize=5000)
         self.scanner = KVRTScanner(self.store, self.events)
         self.scan_active = False
         self._loading_profile = False
@@ -971,7 +1095,10 @@ class ScannerApp:
 
     def _log(self, message: str) -> None:
         self.log_view.configure(state="normal")
-        self.log_view.insert(END, message + "\n")
+        self.log_view.insert(END, message[:MAX_OUTPUT_LINE_CHARS] + "\n")
+        line_count = int(self.log_view.index("end-1c").split(".")[0])
+        if line_count > MAX_GUI_LOG_LINES:
+            self.log_view.delete("1.0", f"{line_count - MAX_GUI_LOG_LINES}.0")
         self.log_view.see(END)
         self.log_view.configure(state="disabled")
 
